@@ -9,14 +9,15 @@ use smithay::{
             AbsolutePositionEvent, Axis, ButtonState, InputEvent, InputTime, KeyState,
             KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
         },
-        renderer::{glow::GlowRenderer, utils::on_commit_buffer_handler, ImportDma},
+        renderer::{gles::GlesTexture, glow::GlowRenderer, utils::on_commit_buffer_handler, ImportDma},
         session::{libseat::LibSeatSession, Session},
         winit::WinitGraphicsBackend,
     },
     desktop::{utils::under_from_surface_tree, WindowSurfaceType},
     input::{
+        dnd::{DnDGrab, DndGrabHandler, DndTarget, GrabType, Source},
         keyboard::{FilterResult, Keysym, XkbConfig},
-        pointer::{AxisFrame, ButtonEvent, MotionEvent, PointerHandle},
+        pointer::{AxisFrame, ButtonEvent, Focus, MotionEvent, PointerHandle},
         Seat, SeatHandler, SeatState,
     },
     output::{Mode, Output, PhysicalProperties, Subpixel},
@@ -32,7 +33,7 @@ use smithay::{
             DisplayHandle, Resource,
         },
     },
-    utils::{Logical, Physical, Point, Size, SERIAL_COUNTER},
+    utils::{Buffer as BufferCoord, Logical, Physical, Point, Serial, Size, SERIAL_COUNTER},
     wayland::{
         buffer::BufferHandler,
         compositor::{with_states, CompositorClientState, CompositorHandler, CompositorState},
@@ -68,6 +69,7 @@ use smithay::{
 
 use crate::{
     config::{normalize_sym, Action, Config, ModMask, MouseAction, MouseButton},
+    ring::{self, RingHit, RingMenu},
     scene::{
         compute_popup_model, compute_view_proj, dir_from_yaw_pitch, raycast_quad, Layer3D,
         Popup3D, Saved3DState, Window3D, FOV_Y_DEG, QUAD_HALF_H, QUAD_HALF_W,
@@ -112,6 +114,16 @@ impl ActiveBackend {
 
     pub fn is_tty(&self) -> bool {
         matches!(self, ActiveBackend::Tty { .. })
+    }
+
+    pub fn waiting_for_vblank(&self) -> bool {
+        matches!(
+            self,
+            ActiveBackend::Tty {
+                waiting_for_vblank: true,
+                ..
+            }
+        )
     }
 }
 
@@ -200,6 +212,17 @@ pub(crate) struct State {
     pub last_winit_pos: Option<(f64, f64)>,
     pub running: bool,
     pub start_time: Instant,
+    pub ring_menu: RingMenu,
+    ring_slider_drag: Option<usize>,
+    pub dnd_icon: Option<WlSurface>,
+    pub dnd_icon_cache: Option<(Size<i32, BufferCoord>, GlesTexture)>,
+    pub dnd_icon_origin: (f64, f64),
+    pub dnd_icon_dirty: bool,
+    pub dnd_icon_pos: (f32, f32),
+    pub dnd_icon_vel: (f32, f32),
+    pub dnd_icon_angle: f32,
+    pub dnd_icon_ang_vel: f32,
+    dnd_icon_physics_ready: bool,
 }
 
 impl State {
@@ -322,6 +345,95 @@ impl State {
             last_winit_pos: None,
             running: true,
             start_time: Instant::now(),
+            ring_menu: RingMenu::new(),
+            ring_slider_drag: None,
+            dnd_icon: None,
+            dnd_icon_cache: None,
+            dnd_icon_origin: (0.0, 0.0),
+            dnd_icon_dirty: false,
+            dnd_icon_pos: (0.0, 0.0),
+            dnd_icon_vel: (0.0, 0.0),
+            dnd_icon_angle: 0.0,
+            dnd_icon_ang_vel: 0.0,
+            dnd_icon_physics_ready: false,
+        }
+    }
+
+    /// Springy dangling motion for the drag-and-drop icon. The icon is
+    /// attached to the cursor with an underdamped spring and swings/tilts
+    /// based on its lag and velocity instead of snapping rigidly to the
+    /// cursor.
+    pub fn step_dnd_icon(&mut self, dt: f32) {
+        if self.dnd_icon.is_none() {
+            self.dnd_icon_physics_ready = false;
+            return;
+        }
+        let dt = dt.clamp(0.0, 0.033);
+        if dt <= 0.0 {
+            return;
+        }
+        let (iw, ih) = self
+            .dnd_icon_cache
+            .as_ref()
+            .map(|(sz, _)| (sz.w.max(1) as f32, sz.h.max(1) as f32))
+            .unwrap_or((48.0, 48.0));
+        let win = self.backend.size();
+        let max_x = (win.w.max(1) as f32 - iw).max(0.0);
+        let max_y = (win.h.max(1) as f32 - ih).max(0.0);
+        let target = (
+            (self.cursor_pos.0 as f32 + 12.0).clamp(0.0, max_x),
+            (self.cursor_pos.1 as f32 + 12.0).clamp(0.0, max_y),
+        );
+        if !self.dnd_icon_physics_ready {
+            self.dnd_icon_pos = target;
+            self.dnd_icon_vel = (0.0, 0.0);
+            self.dnd_icon_angle = 0.0;
+            self.dnd_icon_ang_vel = 0.0;
+            self.dnd_icon_physics_ready = true;
+            return;
+        }
+
+        // Underdamped 2D spring (slightly bouncy pendulum-like follow).
+        let k = 280.0_f32;
+        let damp = 14.0_f32;
+        let ax = (target.0 - self.dnd_icon_pos.0) * k - self.dnd_icon_vel.0 * damp;
+        let ay = (target.1 - self.dnd_icon_pos.1) * k - self.dnd_icon_vel.1 * damp;
+        self.dnd_icon_vel.0 += ax * dt;
+        self.dnd_icon_vel.1 += ay * dt;
+        self.dnd_icon_pos.0 += self.dnd_icon_vel.0 * dt;
+        self.dnd_icon_pos.1 += self.dnd_icon_vel.1 * dt;
+
+        // Bounce softly off screen edges.
+        if self.dnd_icon_pos.0 < 0.0 {
+            self.dnd_icon_pos.0 = 0.0;
+            self.dnd_icon_vel.0 = self.dnd_icon_vel.0.abs() * 0.35;
+        } else if self.dnd_icon_pos.0 > max_x {
+            self.dnd_icon_pos.0 = max_x;
+            self.dnd_icon_vel.0 = -self.dnd_icon_vel.0.abs() * 0.35;
+        }
+        if self.dnd_icon_pos.1 < 0.0 {
+            self.dnd_icon_pos.1 = 0.0;
+            self.dnd_icon_vel.1 = self.dnd_icon_vel.1.abs() * 0.35;
+        } else if self.dnd_icon_pos.1 > max_y {
+            self.dnd_icon_pos.1 = max_y;
+            self.dnd_icon_vel.1 = -self.dnd_icon_vel.1.abs() * 0.35;
+        }
+
+        // Swing angle follows the spring lag/velocity, with its own damped
+        // spring for the wobble.
+        let lag_x = self.dnd_icon_pos.0 - target.0;
+        let desired_angle =
+            (-lag_x * 0.010 - self.dnd_icon_vel.0 * 0.0045).clamp(-0.65, 0.65);
+        let ang_acc = (desired_angle - self.dnd_icon_angle) * 170.0
+            - self.dnd_icon_ang_vel * 12.0;
+        self.dnd_icon_ang_vel += ang_acc * dt;
+        self.dnd_icon_angle =
+            (self.dnd_icon_angle + self.dnd_icon_ang_vel * dt).clamp(-0.85, 0.85);
+    }
+
+    pub fn start_autostart(&self) {
+        for cmd in &self.config.autostart {
+            ring::spawn_shell(cmd, &self.socket_name);
         }
     }
 
@@ -409,6 +521,30 @@ impl State {
             self.cam_pitch,
             self.backend.is_tty(),
         )
+    }
+
+    /// World-space direction of the ray from the camera through the cursor.
+    fn cursor_ray_dir(&self) -> Vec3 {
+        let size = self.backend.size();
+        if size.w <= 0 || size.h <= 0 {
+            return self.cam_forward();
+        }
+        let ndc_x = (2.0 * self.cursor_pos.0 as f32 / size.w as f32) - 1.0;
+        let ndc_y = self.y_sign() * ((2.0 * self.cursor_pos.1 as f32 / size.h as f32) - 1.0);
+        let inv_vp = self.view_proj().inverse();
+        let near_h = inv_vp * Vec4::new(ndc_x, ndc_y, -1.0, 1.0);
+        let far_h = inv_vp * Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+        if near_h.w.abs() < 1e-6 || far_h.w.abs() < 1e-6 {
+            return self.cam_forward();
+        }
+        let near = near_h.truncate() / near_h.w;
+        let far = far_h.truncate() / far_h.w;
+        let dir = (far - near).normalize_or_zero();
+        if dir.length_squared() > 0.001 {
+            dir
+        } else {
+            self.cam_forward()
+        }
     }
 
     fn current_mod_mask(&self) -> ModMask {
@@ -517,19 +653,6 @@ impl State {
 
         if let Some(layer) = self.layers.last() {
             let target = layer.surface.wl_surface().clone();
-            if let Some(kbd) = self.seat.get_keyboard() {
-                kbd.set_focus(self, Some(target), SERIAL_COUNTER.next_serial());
-            }
-            return;
-        }
-
-        if let Some(popup) = self
-            .popups
-            .iter()
-            .rev()
-            .find(|p| p.visible && p.surface.alive())
-        {
-            let target = popup.surface.wl_surface().clone();
             if let Some(kbd) = self.seat.get_keyboard() {
                 kbd.set_focus(self, Some(target), SERIAL_COUNTER.next_serial());
             }
@@ -767,6 +890,18 @@ impl State {
         }
     }
 
+    fn move_focused_window(&mut self, delta: Vec3) {
+        let Some(win) = self.windows.get_mut(self.focused_idx) else {
+            return;
+        };
+        if win.closing || win.is_fullscreen {
+            return;
+        }
+        win.pos += delta;
+        win.vel = Vec3::ZERO;
+        win.ang_vel = Vec3::ZERO;
+    }
+
     /// Snaps the focused window edge-to-edge next to its nearest neighbor in 3D space.
     fn snap_to_nearest_window(&mut self) {
         let idx = self.focused_idx;
@@ -935,6 +1070,42 @@ impl State {
                         }
                     }
                 }
+            }
+            Action::RingMenu => {
+                if self.region_screenshot_active {
+                    self.cancel_region_screenshot();
+                }
+                self.ring_slider_drag = None;
+                self.ring_menu.toggle();
+            }
+            Action::VolumeUp => ring::step_audio(&self.socket_name, 5),
+            Action::VolumeDown => ring::step_audio(&self.socket_name, -5),
+            Action::VolumeMute => ring::trigger_audio_toggle(&self.socket_name),
+            Action::BrightnessUp => ring::step_brightness(&self.socket_name, 5),
+            Action::BrightnessDown => ring::step_brightness(&self.socket_name, -5),
+            Action::MoveWindowLeft => {
+                let delta = -self.cam_right() * 0.22;
+                self.move_focused_window(delta);
+            }
+            Action::MoveWindowRight => {
+                let delta = self.cam_right() * 0.22;
+                self.move_focused_window(delta);
+            }
+            Action::MoveWindowUp => {
+                let cam_up = self.cam_right().cross(self.cam_forward()).normalize();
+                self.move_focused_window(cam_up * 0.22);
+            }
+            Action::MoveWindowDown => {
+                let cam_up = self.cam_right().cross(self.cam_forward()).normalize();
+                self.move_focused_window(-cam_up * 0.22);
+            }
+            Action::MoveWindowForward => {
+                let delta = self.cam_forward() * 0.22;
+                self.move_focused_window(delta);
+            }
+            Action::MoveWindowBack => {
+                let delta = -self.cam_forward() * 0.22;
+                self.move_focused_window(delta);
             }
             Action::Exit => {
                 self.running = false;
@@ -1261,6 +1432,180 @@ impl State {
         }
     }
 
+    fn focus_window_index(&mut self, idx: usize) {
+        if idx >= self.windows.len() {
+            return;
+        }
+        self.focused_idx = idx;
+        let cam_pos = self.cam_pos;
+        let to_win = self.windows[idx].pos - cam_pos;
+        if to_win.length_squared() > 0.001 {
+            let dir = to_win.normalize();
+            self.target_yaw = dir.x.atan2(-dir.z);
+            self.target_pitch = dir.y.clamp(-0.98, 0.98).asin().clamp(-1.25, 1.25);
+        }
+        self.update_focus();
+    }
+
+    fn update_ring_slider_drag(&mut self) {
+        let Some(idx) = self.ring_slider_drag else { return };
+        let win_size = self.backend.size();
+        let cursor = self.cursor_pos;
+        if let Some(frac) = self.ring_menu.slider_fraction_at(idx, cursor, win_size) {
+            self.ring_menu.preview_slider(idx, frac);
+        }
+    }
+
+    fn handle_ring_button(&mut self, code: u32, state: ButtonState) {
+        if state == ButtonState::Pressed {
+            self.swallowed_buttons.insert(code);
+            self.ring_slider_drag = None;
+            let left = code == 0x110;
+            let right = code == 0x111;
+            let middle = code == 0x112;
+            let win_size = self.backend.size();
+            let hit = if left || right || middle {
+                self.ring_menu.hit_test(self.cursor_pos, win_size)
+            } else {
+                None
+            };
+            if right {
+                if let Some(RingHit::Ring1(idx)) = hit {
+                    if self.ring_menu.tray_service_for(idx).is_some() {
+                        self.ring_menu.send_tray_click(&RingHit::Ring1(idx), true, self.cursor_pos);
+                        return;
+                    }
+                    if self.ring_menu.slider_kind(idx) == Some(ring::RingSliderKind::Audio) {
+                        ring::trigger_audio_toggle(&self.socket_name);
+                        self.ring_menu.mark_dirty();
+                        return;
+                    }
+                }
+                if self.ring_menu.app_menu_open {
+                    self.ring_menu.set_app_menu_open(false);
+                } else {
+                    self.ring_menu.close();
+                }
+                return;
+            }
+            if !(left || middle) {
+                return;
+            }
+            let Some(hit) = hit else {
+                if self.ring_menu.app_menu_open {
+                    self.ring_menu.set_app_menu_open(false);
+                } else {
+                    self.ring_menu.close();
+                }
+                return;
+            };
+            match hit {
+                RingHit::Center => {
+                    if left {
+                        self.ring_menu.toggle_app_menu();
+                    }
+                }
+                RingHit::Ring1(idx) => {
+                    let kind = {
+                        let Some(view) = self.ring_menu.view.as_ref() else { return };
+                        let Some(entry) = view.ring1.get(idx) else { return };
+                        entry.kind.clone()
+                    };
+                    match kind {
+                        ring::Ring1Kind::Tray { .. } => {
+                            if left || right {
+                                self.ring_menu.send_tray_click(&hit, right, self.cursor_pos);
+                                if left {
+                                    self.ring_menu.close();
+                                }
+                            }
+                        }
+                        ring::Ring1Kind::Network => {
+                            if left {
+                                ring::trigger_network_editor(&self.socket_name);
+                                self.ring_menu.close();
+                            }
+                        }
+                        ring::Ring1Kind::Audio | ring::Ring1Kind::Brightness => {
+                            if left {
+                                if let Some(frac) = self
+                                    .ring_menu
+                                    .slider_fraction_at(idx, self.cursor_pos, win_size)
+                                {
+                                    self.ring_menu.preview_slider(idx, frac);
+                                    if self.ring_menu.slider_kind(idx).is_some() {
+                                        self.ring_slider_drag = Some(idx);
+                                    }
+                                }
+                            }
+                        }
+                        ring::Ring1Kind::Battery => {}
+                    }
+                }
+                RingHit::Ring2(idx) => {
+                    let window_idx = self
+                        .ring_menu
+                        .view
+                        .as_ref()
+                        .and_then(|v| v.ring2.get(idx))
+                        .map(|e| e.window_idx);
+                    if let Some(win_idx) = window_idx {
+                        if left {
+                            self.focus_window_index(win_idx);
+                            self.ring_menu.close();
+                        } else if middle {
+                            if let Some(win) = self.windows.get_mut(win_idx) {
+                                win.surface.send_close();
+                                win.start_closing();
+                            }
+                            self.update_focus();
+                            self.ring_menu.mark_dirty();
+                        }
+                    }
+                }
+                RingHit::AppEntry(idx) => {
+                    if left {
+                        let app_index = self
+                            .ring_menu
+                            .view
+                            .as_ref()
+                            .and_then(|v| v.app_entries.get(idx))
+                            .map(|e| e.app_index);
+                        if let Some(app_idx) = app_index {
+                            if let Some(entry) = self.ring_menu.apps.get(app_idx).cloned() {
+                                ring::launch_desktop(&entry, &self.socket_name);
+                            }
+                        }
+                        self.ring_menu.close();
+                    }
+                }
+                RingHit::AppPrev => {
+                    if left {
+                        self.ring_menu.change_page(-1);
+                    }
+                }
+                RingHit::AppNext => {
+                    if left {
+                        self.ring_menu.change_page(1);
+                    }
+                }
+                RingHit::Panel => {
+                    if left && self.ring_menu.app_menu_open {
+                        self.ring_menu.set_app_menu_open(false);
+                    }
+                }
+            }
+        } else {
+            if code == 0x110 {
+                if let Some(idx) = self.ring_slider_drag.take() {
+                    self.ring_menu.commit_slider(idx, &self.socket_name);
+                }
+            }
+            self.swallowed_buttons.remove(&code);
+            self.held_buttons.remove(&code);
+        }
+    }
+
     pub fn handle_input<I: smithay::backend::input::InputBackend>(&mut self, event: InputEvent<I>) {
         match event {
             InputEvent::PointerMotion { event } => {
@@ -1279,7 +1624,17 @@ impl State {
         }
         return;
     }
-    if self.active_mouse_action().is_none() && size.w > 0 && size.h > 0 {
+    if self.ring_menu.open {
+        if size.w > 0 && size.h > 0 {
+            self.cursor_pos.0 =
+                (self.cursor_pos.0 + dx as f64).clamp(0.0, (size.w - 1) as f64);
+            self.cursor_pos.1 =
+                (self.cursor_pos.1 + dy as f64).clamp(0.0, (size.h - 1) as f64);
+        }
+        self.update_ring_slider_drag();
+        return;
+    }
+    if size.w > 0 && size.h > 0 {
         self.cursor_pos.0 =
             (self.cursor_pos.0 + dx as f64).clamp(0.0, (size.w - 1) as f64);
         self.cursor_pos.1 =
@@ -1306,9 +1661,16 @@ InputEvent::PointerMotionAbsolute { event } => {
         }
         return;
     }
-    if self.active_mouse_action().is_none() {
-        self.cursor_pos = pos;
+    if self.ring_menu.open {
+        let size = self.backend.size();
+        if size.w > 0 && size.h > 0 {
+            self.cursor_pos.0 = pos.0.clamp(0.0, (size.w - 1) as f64);
+            self.cursor_pos.1 = pos.1.clamp(0.0, (size.h - 1) as f64);
+        }
+        self.update_ring_slider_drag();
+        return;
     }
+    self.cursor_pos = pos;
     self.process_pointer_move(dx, dy);
     }
     InputEvent::PointerButton { event } => {
@@ -1348,10 +1710,31 @@ InputEvent::PointerMotionAbsolute { event } => {
             return;
         }
 
+        if self.ring_menu.open {
+            self.handle_ring_button(code, state);
+            return;
+        }
+        if state == ButtonState::Released {
+            self.ring_slider_drag = None;
+        }
+
                 let serial = SERIAL_COUNTER.next_serial();
                 let time = InputTime::now();
 
                 if state == ButtonState::Pressed {
+                    // Track the pressed button so mouse_bind actions that require
+                    // a button (move_freehand, move_orbit, rotate_*, ...) match
+                    // while the button is held.
+                    self.held_buttons.insert(code);
+                    self.sync_grab_state();
+                    if self.space_pressed {
+                        // Compositor grabbed the pointer for a window drag:
+                        // swallow the press so the client doesn't get an
+                        // unmatched button press and focus the grabbed window.
+                        self.swallowed_buttons.insert(code);
+                        self.update_focus();
+                        return;
+                    }
                     // If region screenshot is active, swallow the click and track
                     if self.region_screenshot_active {
                         self.swallowed_buttons.insert(code);
@@ -1462,6 +1845,19 @@ InputEvent::PointerMotionAbsolute { event } => {
                     // No scroll-zooming the scene behind the selection UI.
                     return;
                 }
+                if self.ring_menu.open {
+                    let scroll_steps = if let Some(v120) = event.amount_v120(Axis::Vertical) {
+                        (v120 as f32) / 120.0
+                    } else if let Some(v) = event.amount(Axis::Vertical) {
+                        (v as f32) / 15.0
+                    } else {
+                        0.0
+                    };
+                    if scroll_steps.abs() > 1e-4 {
+                        self.ring_menu.scroll_apps(if scroll_steps > 0.0 { 1 } else { -1 });
+                    }
+                    return;
+                }
                 if self.win_pressed {
                     let scroll_steps = if let Some(v120) = event.amount_v120(Axis::Vertical) {
                         -(v120 as f32) / 120.0
@@ -1471,18 +1867,25 @@ InputEvent::PointerMotionAbsolute { event } => {
                         0.0
                     };
                     if scroll_steps.abs() > 1e-4 {
+                        // Move along the ray under the cursor instead of the
+                        // camera center axis, so zooming happens around the
+                        // point the cursor is aimed at.
+                        let ray_dir = self.cursor_ray_dir();
                         let forward = self.cam_forward();
                         if self.shift_pressed {
-                            let target_idx = self.hovered_idx.unwrap_or(self.focused_idx);
+                            let target_idx = match self.raycast_target() {
+                                Some(RaycastHit::Window { idx, .. }) => idx,
+                                _ => self.hovered_idx.unwrap_or(self.focused_idx),
+                            };
                             let cam_pos = self.cam_pos;
                             if let Some(win) = self.windows.get_mut(target_idx) {
                                 if !win.closing && !win.is_fullscreen {
                                     self.focused_idx = target_idx;
-                                    let step = forward * (scroll_steps * 0.22);
+                                    let step = ray_dir * (scroll_steps * 0.22);
                                     let next_pos = win.pos + step;
                                     if (next_pos - cam_pos).dot(forward) > 0.55 {
                                         win.pos = next_pos;
-                                        win.vel = (win.vel + forward * (scroll_steps * 2.4))
+                                        win.vel = (win.vel + ray_dir * (scroll_steps * 2.4))
                                             .clamp_length_max(14.0);
                                     } else {
                                         win.vel = Vec3::ZERO;
@@ -1490,7 +1893,7 @@ InputEvent::PointerMotionAbsolute { event } => {
                                 }
                             }
                         } else {
-                            self.target_pos += forward * (scroll_steps * 0.45);
+                            self.target_pos += ray_dir * (scroll_steps * 0.45);
                         }
                     }
                     return;
@@ -1510,8 +1913,59 @@ InputEvent::PointerMotionAbsolute { event } => {
                 if let Some(v) = event.amount_v120(Axis::Vertical) {
                     frame = frame.v120(Axis::Vertical, v as i32);
                 }
+                // Refresh pointer focus/location from the current cursor ray
+                // before scrolling: Wayland axis events carry no coordinates,
+                // clients use the last motion position to pick what to scroll.
+                // Keeping focus stale makes scrolling affect the wrong pane or
+                // the previously hovered window.
+                let hit = self.raycast_target();
+                self.hovered_idx = match &hit {
+                    Some(RaycastHit::Window { idx, .. }) => Some(*idx),
+                    _ => None,
+                };
+                let focus = match hit {
+                    Some(RaycastHit::Layer {
+                        surf,
+                        surf_origin,
+                        coords: (sx, sy),
+                    })
+                    | Some(RaycastHit::Popup {
+                        surf,
+                        surf_origin,
+                        coords: (sx, sy),
+                    })
+                    | Some(RaycastHit::Window {
+                        surf,
+                        surf_origin,
+                        coords: (sx, sy),
+                        ..
+                    }) => Some((surf, surf_origin, (sx, sy))),
+                    None => None,
+                };
                 if let Some(ptr) = self.seat.get_pointer() {
-                    ptr.axis(self, frame);
+                    let serial = SERIAL_COUNTER.next_serial();
+                    if let Some((surf, surf_origin, (sx, sy))) = focus {
+                        ptr.motion(
+                            self,
+                            Some((surf, surf_origin)),
+                            &MotionEvent {
+                                location: (sx, sy).into(),
+                                serial,
+                                time,
+                            },
+                        );
+                        ptr.axis(self, frame);
+                    } else {
+                        ptr.motion(
+                            self,
+                            None,
+                            &MotionEvent {
+                                location: (0.0, 0.0).into(),
+                                serial,
+                                time,
+                            },
+                        );
+                    }
                     ptr.frame(self);
                 }
             }
@@ -1567,6 +2021,55 @@ InputEvent::PointerMotionAbsolute { event } => {
                             }
 
                             state.sync_grab_state();
+
+                            // Let modifier key transitions reach the focused
+                            // client even while compositor UI/modal states are
+                            // active; otherwise released Super/Alt stay stuck
+                            // in the client's modifier state after closing the
+                            // ring menu or region screenshot UI.
+                            let raw_sym = sym.raw();
+                            let is_modifier_key = matches!(
+                                raw_sym,
+                                0xffe1..=0xffee | 0xfe03 | 0xfe11 | 0xff7e
+                            );
+                            if is_modifier_key {
+                                return FilterResult::Forward;
+                            }
+
+                            if state.ring_menu.open {
+                                if key_state == KeyState::Pressed {
+                                    let raw = sym.raw();
+                                    if let Some(bind) = state
+                                        .config
+                                        .binds
+                                        .iter()
+                                        .find(|b| {
+                                            matches!(
+                                                b.action,
+                                                Action::RingMenu
+                                                    | Action::VolumeUp
+                                                    | Action::VolumeDown
+                                                    | Action::VolumeMute
+                                                    | Action::BrightnessUp
+                                                    | Action::BrightnessDown
+                                            ) && b.mods == cur_mods
+                                                && b.keysym == sym
+                                        })
+                                    {
+                                        triggered_action = Some(bind.action.clone());
+                                        return FilterResult::Intercept(());
+                                    }
+                                    if sym == Keysym::Escape {
+                                        state.ring_slider_drag = None;
+                                        state.ring_menu.close();
+                                    } else if raw == 0xff56 {
+                                        state.ring_menu.change_page(1);
+                                    } else if raw == 0xff55 {
+                                        state.ring_menu.change_page(-1);
+                                    }
+                                }
+                                return FilterResult::Intercept(());
+                            }
 
                             if key_state == KeyState::Pressed {
                                 let raw = sym.raw();
@@ -1643,6 +2146,14 @@ impl CompositorHandler for State {
         let mut root = surface.clone();
         while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
             root = parent;
+        }
+
+        if self
+            .dnd_icon
+            .as_ref()
+            .is_some_and(|icon| icon == surface || icon == &root)
+        {
+            self.dnd_icon_dirty = true;
         }
 
         if let Some(win) = self
@@ -1902,7 +2413,62 @@ impl SelectionHandler for State {
     type SelectionUserData = ();
 }
 
-impl WaylandDndGrabHandler for State {}
+impl DndGrabHandler for State {
+    fn dropped(
+        &mut self,
+        _target: Option<DndTarget<'_, Self>>,
+        _validated: bool,
+        _seat: Seat<Self>,
+        _location: Point<f64, Logical>,
+    ) {
+        self.dnd_icon = None;
+        self.dnd_icon_cache = None;
+        self.dnd_icon_dirty = false;
+        self.dnd_icon_physics_ready = false;
+    }
+
+    fn cancelled(&mut self, _seat: Seat<Self>, _location: Point<f64, Logical>) {
+        self.dnd_icon = None;
+        self.dnd_icon_cache = None;
+        self.dnd_icon_dirty = false;
+        self.dnd_icon_physics_ready = false;
+    }
+}
+
+impl WaylandDndGrabHandler for State {
+    fn dnd_requested<S: Source>(
+        &mut self,
+        source: S,
+        icon: Option<WlSurface>,
+        seat: Seat<Self>,
+        serial: Serial,
+        type_: GrabType,
+    ) {
+        self.dnd_icon_cache = None;
+        self.dnd_icon_dirty = true;
+        self.dnd_icon_physics_ready = false;
+        self.dnd_icon = icon.clone();
+        if let Some(ref icon) = icon {
+            self.output.enter(icon);
+        }
+        match type_ {
+            GrabType::Pointer => {
+                let Some(pointer) = seat.get_pointer() else {
+                    source.cancel();
+                    return;
+                };
+                let Some(start_data) = pointer.grab_start_data() else {
+                    source.cancel();
+                    return;
+                };
+                let grab =
+                    DnDGrab::new_pointer(&self.display_handle, start_data, source, seat.clone());
+                pointer.set_grab(self, grab, serial, Focus::Keep);
+            }
+            _ => source.cancel(),
+        }
+    }
+}
 
 impl DataDeviceHandler for State {
     fn data_device_state(&mut self) -> &mut DataDeviceState {

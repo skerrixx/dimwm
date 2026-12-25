@@ -1,5 +1,6 @@
 mod config;
 mod render;
+mod ring;
 mod scene;
 mod state;
 
@@ -45,8 +46,9 @@ use glam::{Vec2, Vec3};
 use crate::{
     config::Config,
     render::{
-        quad_visible, read_fbo_rgba, read_fbo_rgba_region, render_3d_offscreen,
-        save_screenshot_and_copy, CamMotion, Gl3dPipeline, HudState, ScreenRecorder,
+        prepare_dnd_icon, quad_visible, read_fbo_rgba_region, read_fbo_rgba_scaled,
+        render_3d_offscreen, save_screenshot_and_copy, CamMotion, Gl3dPipeline, HudState,
+        ScreenRecorder,
     },
     scene::{compute_popup_model, resolve_window_collisions},
     state::{ActiveBackend, ClientState, State},
@@ -258,6 +260,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         initial_mode,
         refresh_hz,
     );
+    state.start_autostart();
 
     println!(
         "dimwm started ({}, {}x{} @ {}Hz)! WAYLAND_DISPLAY={}",
@@ -314,6 +317,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut last_render_counts: (usize, usize, usize) = (usize::MAX, usize::MAX, usize::MAX);
     let mut last_render_hud: Option<HudState> = None;
     let mut last_render_bg: [f32; 3] = [f32::NAN; 3];
+    let mut last_render_ring_open = false;
+    let mut last_render_ring_serial = 0_u64;
+    let mut last_render_region_active = false;
 
     // Camera-motion tracking for the background shader API (u_cam_vel /
     // u_cam_speed / u_cam_ang_vel / u_cam_dist_vel). Raw per-frame deltas
@@ -414,6 +420,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         prev_cam_pitch = state.cam_pitch;
         prev_cam_dist = state.cam_dist;
 
+        state.step_dnd_icon(dt);
+
         // 1. Step window inertia physics
         let grabbed_idx = if state.space_pressed {
             state.manipulated_win
@@ -470,6 +478,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         state.auto_focus_visible();
+        let ring_serial = state.ring_menu.sync(
+            &state.windows,
+            state.focused_idx,
+            state.cursor_pos,
+            state.backend.size(),
+        );
 
         let mut loop_idle = false;
         let win_size = state.backend.size();
@@ -477,6 +491,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let bg = state.config.bg_color;
         let elapsed_secs = state.start_time.elapsed().as_secs_f32();
         let is_tty = state.backend.is_tty();
+        let mut presented_frame = false;
 
         if win_size.w > 0 && win_size.h > 0 {
             if state.record_toggle_requested {
@@ -485,8 +500,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let filename = rec.stop();
                     saved_toast = Some((filename, Instant::now()));
                 } else {
-                    let capture_fps = state.effective_fps().min(60);
-                    match ScreenRecorder::start(win_size.w, win_size.h, capture_fps) {
+                    let (rw, rh) = if state.config.record_resolution.0 > 0
+                        && state.config.record_resolution.1 > 0
+                    {
+                        state.config.record_resolution
+                    } else {
+                        (win_size.w, win_size.h)
+                    };
+                    let capture_fps = if state.config.record_fps > 0 {
+                        state.config.record_fps.clamp(1, 60)
+                    } else {
+                        state.effective_fps().min(60)
+                    };
+                    match ScreenRecorder::start(rw, rh, capture_fps, state.config.record_audio) {
                         Ok(rec) => {
                             saved_toast = None;
                             recorder = Some(rec);
@@ -558,7 +584,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 || (state.windows.len(), state.layers.len(), state.popups.len())
                     != last_render_counts
                 || hud_state != last_render_hud
-                || bg != last_render_bg;
+                || bg != last_render_bg
+                || state.ring_menu.open != last_render_ring_open
+                || (state.ring_menu.open && ring_serial != last_render_ring_serial)
+                || state.region_screenshot_active != last_render_region_active;
             if !scene_changed {
                 'scene_scan: {
                     for (i, win) in state.windows.iter().enumerate() {
@@ -623,7 +652,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 || pipeline.bg_uses_time()
                 || recorder.is_some()
                 || state.screenshot_requested
-                || state.region_screenshot_active;
+                || state.region_screenshot_active
+                || state.dnd_icon.is_some();
             let should_render = scene_changed || time_dependent;
             loop_idle = !should_render;
             let mut presented = false;
@@ -643,6 +673,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 None
             };
 
+            let mut offscreen_rendered = false;
             if should_render {
             match &mut state.backend {
                 ActiveBackend::Winit(winit_backend) => {
@@ -668,9 +699,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         false,
                         win_size,
                     )?;
+                    offscreen_rendered = true;
 
                     {
                         let (renderer, mut fb) = winit_backend.bind()?;
+                        let dnd_surface = state.dnd_icon.clone();
+                        if let Some(icon) = dnd_surface {
+                            let _ = prepare_dnd_icon(
+                                renderer,
+                                &icon,
+                                &mut state.dnd_icon_cache,
+                                &mut state.dnd_icon_origin,
+                                &mut state.dnd_icon_dirty,
+                            );
+                        }
                         let mut frame = renderer.render(&mut fb, win_size, Transform::Normal)?;
                         // The offscreen texture covers dst_rect completely,
                         // so clearing first would be a wasted full-screen fill.
@@ -687,15 +729,55 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         } else {
                             frame.clear(Color32F::new(bg[0], bg[1], bg[2], 1.0), &[dst_rect])?;
                         }
+                        {
+                            let cursor_pos = state.cursor_pos;
+                            let ring_open = state.ring_menu.open;
+                            let ring_view = state.ring_menu.view.as_ref();
+                            let dnd_draw = if state.dnd_icon.is_some() {
+                                state
+                                    .dnd_icon_cache
+                                    .as_ref()
+                                    .map(|(sz, tex)| (tex.tex_id(), sz.w, sz.h))
+                            } else {
+                                None
+                            };
+                            let dnd_pos = state.dnd_icon_pos;
+                            let dnd_angle = state.dnd_icon_angle;
+                            let _ = frame.with_context(|gl| {
+                                if let Some((tex_id, iw, ih)) = dnd_draw {
+                                    pipeline.render_dnd_icon(
+                                        gl,
+                                        tex_id,
+                                        dnd_pos,
+                                        (iw as f32, ih as f32),
+                                        dnd_angle,
+                                        win_size,
+                                        false,
+                                    );
+                                }
+                                if let Some(ref hud) = hud_state {
+                                    pipeline.render_hud(gl, hud, win_size, false);
+                                }
+                                if ring_open {
+                                    if let Some(view) = ring_view {
+                                        pipeline.render_ring_menu(
+                                            gl,
+                                            ring_serial,
+                                            view,
+                                            win_size,
+                                            false,
+                                            cursor_pos,
+                                        );
+                                    }
+                                }
+                                if let Some((rect, dragging, cursor)) = region_overlay {
+                                    pipeline.render_region_overlay(
+                                        gl, rect, dragging, cursor, win_size, false,
+                                    );
+                                }
+                            });
+                        }
                         let _ = frame.finish()?;
-                        if let Some(ref hud) = hud_state {
-                            pipeline.render_hud(renderer, hud, win_size, false);
-                        }
-                        if let Some((rect, dragging, cursor)) = region_overlay {
-                            pipeline.render_region_overlay(
-                                renderer, rect, dragging, cursor, win_size, false,
-                            );
-                        }
                     }
                     winit_backend.submit(None)?;
                     presented = true;
@@ -726,14 +808,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             elapsed_secs,
                             state.cursor_pos,
                             true,
-                            // The selection UI's crosshair replaces the
-                            // composited cursor, keeping it out of captures.
-                            !state.region_screenshot_active,
+                            // Selection/ring overlays draw their own cursor on
+                            // top (and keep it out of captures).
+                            !state.region_screenshot_active && !state.ring_menu.open,
                             win_size,
                         )?;
+                        offscreen_rendered = true;
 
                         if let Ok((mut dmabuf, _age)) = surface.next_buffer() {
                             {
+                                let dnd_surface = state.dnd_icon.clone();
+                                if let Some(icon) = dnd_surface {
+                                    let _ = prepare_dnd_icon(
+                                        renderer,
+                                        &icon,
+                                        &mut state.dnd_icon_cache,
+                                        &mut state.dnd_icon_origin,
+                                        &mut state.dnd_icon_dirty,
+                                    );
+                                }
                                 let mut fb = renderer.bind(&mut dmabuf)?;
                                 let mut frame =
                                     renderer.render(&mut fb, win_size, Transform::Normal)?;
@@ -750,15 +843,55 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 } else {
                                     frame.clear(Color32F::new(bg[0], bg[1], bg[2], 1.0), &[dst_rect])?;
                                 }
+                                {
+                                    let cursor_pos = state.cursor_pos;
+                                    let ring_open = state.ring_menu.open;
+                                    let ring_view = state.ring_menu.view.as_ref();
+                                    let dnd_draw = if state.dnd_icon.is_some() {
+                                        state
+                                            .dnd_icon_cache
+                                            .as_ref()
+                                            .map(|(sz, tex)| (tex.tex_id(), sz.w, sz.h))
+                                    } else {
+                                        None
+                                    };
+                                    let dnd_pos = state.dnd_icon_pos;
+                                    let dnd_angle = state.dnd_icon_angle;
+                                    let _ = frame.with_context(|gl| {
+                                        if let Some((tex_id, iw, ih)) = dnd_draw {
+                                            pipeline.render_dnd_icon(
+                                                gl,
+                                                tex_id,
+                                                dnd_pos,
+                                                (iw as f32, ih as f32),
+                                                dnd_angle,
+                                                win_size,
+                                                true,
+                                            );
+                                        }
+                                        if let Some(ref hud) = hud_state {
+                                            pipeline.render_hud(gl, hud, win_size, true);
+                                        }
+                                        if ring_open {
+                                            if let Some(view) = ring_view {
+                                                pipeline.render_ring_menu(
+                                                    gl,
+                                                    ring_serial,
+                                                    view,
+                                                    win_size,
+                                                    true,
+                                                    cursor_pos,
+                                                );
+                                            }
+                                        }
+                                        if let Some((rect, dragging, cursor)) = region_overlay {
+                                            pipeline.render_region_overlay(
+                                                gl, rect, dragging, cursor, win_size, true,
+                                            );
+                                        }
+                                    });
+                                }
                                 let _ = frame.finish()?;
-                                if let Some(ref hud) = hud_state {
-                                    pipeline.render_hud(renderer, hud, win_size, true);
-                                }
-                                if let Some((rect, dragging, cursor)) = region_overlay {
-                                    pipeline.render_region_overlay(
-                                        renderer, rect, dragging, cursor, win_size, true,
-                                    );
-                                }
                             }
                             if surface.queue_buffer(None, None, ()).is_ok() {
                                 *waiting_for_vblank = true;
@@ -782,6 +915,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 last_render_hud.clone_from(&hud_state);
                 last_render_bg = bg;
+                last_render_ring_open = state.ring_menu.open;
+                last_render_ring_serial = if state.ring_menu.open { ring_serial } else { 0 };
+                last_render_region_active = state.region_screenshot_active;
+                presented_frame = true;
             }
 
             if state.screenshot_requested {
@@ -823,59 +960,73 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             if let Some(ref mut rec) = recorder {
-                // Reading wider/taller than the offscreen texture is an
-                // out-of-bounds glReadPixels (silent black frames); skip
-                // capture while the output is smaller than at record start.
-                if !rec.paused
-                    && rec.width <= win_size.w
-                    && rec.height <= win_size.h
-                    && rec.last_frame_time.elapsed() >= rec.frame_interval
-                {
-                    if let Some(tex_id) = offscreen_tex.as_ref().map(|(_, t)| t.tex_id()) {
-                        rec.last_frame_time = Instant::now();
-                        if let Some(rgba) = read_fbo_rgba(
-                            state.backend.renderer(),
-                            &mut pipeline,
-                            tex_id,
-                            rec.width,
-                            rec.height,
-                        ) {
-                            rec.push_frame(rgba);
+                if !rec.paused && offscreen_rendered {
+                    let now = Instant::now();
+                    let slots = rec.due_capture_slots(now);
+                    if slots > 0 {
+                        if let Some((src_size, tex)) = offscreen_tex.as_ref() {
+                            if let Some(rgba) = read_fbo_rgba_scaled(
+                                state.backend.renderer(),
+                                &mut pipeline,
+                                tex.tex_id(),
+                                src_size.w,
+                                src_size.h,
+                                rec.width,
+                                rec.height,
+                            ) {
+                                rec.commit_capture_slots(now, slots);
+                                rec.push_captured(rgba, slots);
+                            }
                         }
                     }
                 }
             }
         }
 
-        let elapsed = state.start_time.elapsed();
-        for win in &state.windows {
-            if !win.closing {
+        if presented_frame {
+            let elapsed = state.start_time.elapsed();
+            let fullscreen_cover = state
+                .windows
+                .iter()
+                .any(|w| w.is_fullscreen && !w.closing && w.alpha() > 0.9);
+            // Only advance frame callbacks of surfaces that were actually
+            // presented (and visible). Sending them on skipped iterations or
+            // to hidden windows makes games/apps render ahead of the display
+            // at full CPU/GPU load and causes input lag.
+            for win in &state.windows {
+                if !win.closing
+                    && (win.is_fullscreen || !fullscreen_cover)
+                    && win.is_visible(vp, state.cam_dist, elapsed_secs)
+                {
+                    smithay::desktop::utils::send_frames_surface_tree(
+                        win.surface.wl_surface(),
+                        &state.output,
+                        elapsed,
+                        Some(Duration::ZERO),
+                        |_, _| Some(state.output.clone()),
+                    );
+                }
+            }
+            for layer in &state.layers {
                 smithay::desktop::utils::send_frames_surface_tree(
-                    win.surface.wl_surface(),
+                    layer.surface.wl_surface(),
                     &state.output,
                     elapsed,
                     Some(Duration::ZERO),
                     |_, _| Some(state.output.clone()),
                 );
             }
-        }
-        for layer in &state.layers {
-            smithay::desktop::utils::send_frames_surface_tree(
-                layer.surface.wl_surface(),
-                &state.output,
-                elapsed,
-                Some(Duration::ZERO),
-                |_, _| Some(state.output.clone()),
-            );
-        }
-        for popup in &state.popups {
-            smithay::desktop::utils::send_frames_surface_tree(
-                popup.surface.wl_surface(),
-                &state.output,
-                elapsed,
-                Some(Duration::ZERO),
-                |_, _| Some(state.output.clone()),
-            );
+            for popup in &state.popups {
+                if popup.visible {
+                    smithay::desktop::utils::send_frames_surface_tree(
+                        popup.surface.wl_surface(),
+                        &state.output,
+                        elapsed,
+                        Some(Duration::ZERO),
+                        |_, _| Some(state.output.clone()),
+                    );
+                }
+            }
         }
 
         let target_fps = state.effective_fps();
@@ -884,7 +1035,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         // libinput/DRM/session are calloop sources, so input still wakes
         // dispatch instantly. On winit events are polled per iteration,
         // so lengthening the timeout there would add input latency.
-        let dispatch_timeout = if loop_idle && state.backend.is_tty() {
+        let dispatch_timeout = if state.backend.is_tty()
+            && (loop_idle || state.backend.waiting_for_vblank())
+        {
+            // VBlank/input events still wake calloop immediately; this only
+            // stops the loop from spinning at config.fps while waiting.
             Duration::from_millis(50)
         } else {
             frame_budget
