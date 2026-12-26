@@ -32,21 +32,23 @@ dimwm stores its config file in `$HOME/.config/dimwm/config.toml`. it's quite ea
 
 - `autostart = "CMD"` : command launched once when dimwm starts (shell syntax, with `WAYLAND_DISPLAY` set). Repeat the key for multiple commands, or use a list: `autostart = ["waybar", "mako"]` (multiline lists work too).
 
-- `bind = Mod + Alt, Space, ring_menu` : toggles the radial ring menu (default `Mod+Alt+Space`). The center shows the clock/date and an apps button; the first ring holds the actual tray app icons (built-in StatusNotifierWatcher host), NetworkManager, PulseAudio volume slider, screen brightness slider and battery status; the second ring evenly displays running apps and automatically expands its radius when there are too many. Drag the volume/brightness sliders directly (right-click volume to mute), click an app/window icon to focus or launch it, use the mouse wheel in the app list to flip pages, and `Esc`/right-click to close.
+- `bind = Mod + Alt, Space, ring_menu` : toggles the radial ring menu (default `Mod+Alt+Space`). The center shows the clock/date and an apps button; the first ring holds the actual tray app icons (built-in StatusNotifierWatcher host), NetworkManager, PulseAudio volume slider, screen brightness slider and battery status; the second ring evenly displays running apps and automatically expands its radius when there are too many. Drag the volume/brightness sliders directly (right-click volume to mute), click an app/window icon to focus or launch it, use the mouse wheel in the app list to flip pages, and `Esc`/right-click to close. Items bounce in with a stagger when it opens and pop with a springy overshoot on hover; tray items needing attention pulse.
 
-- Moving windows:
-  - Mouse: hold `Mod` and drag with LMB (`move_freehand`) to move a window in the camera plane; RMB drag orbits it around the camera (`move_orbit`); MMB drag rotates freely; side buttons rotate Y/X; `Mod + Z/X/C` + mouse move rotate around Y/X/Z; `Mod` alone + mouse move controls the camera. These live in `mouse_bind = ...` lines in the config.
-  - Keyboard: focused window can be moved with `Mod + Ctrl + arrows` (`move_window_left/right/up/down`) and `Mod + Ctrl + PageUp/PageDown` (`move_window_forward/back`); rebind or use `move_window_*` action names as needed. Also `Mod + Shift + wheel` moves the hovered/focused window forward/back, while `Mod + wheel` moves the camera.
+- `bind = Mod, O, overview` : toggles the overview (default `Mod+O`): every open window flies into a grid in front of the camera, shrunk just enough for all of them to fit on screen at once (hovering lifts a thumbnail). This is view-only — factual window sizes/positions are untouched, and closing the overview (or clicking a thumbnail, which also focuses that window) springs everything back exactly where it was. `Esc`/right-click on empty space exits without focusing.
 
-- Recording (`Mod + R` / `Mod + Shift + P` pause) settings:
+- moving windows:
+  - mouse: hold `Mod` and drag with LMB (`move_freehand`) to move a window in the camera plane; RMB drag orbits it around the camera (`move_orbit`); MMB drag rotates freely; side buttons rotate Y/X; `Mod + Z/X/C` + mouse move rotate around Y/X/Z; `Mod` alone + mouse move controls the camera. These live in `mouse_bind = ...` lines in the config.
+  - keyboard: focused window can be moved with `Mod + Ctrl + arrows` (`move_window_left/right/up/down`) and `Mod + Ctrl + PageUp/PageDown` (`move_window_forward/back`); rebind or use `move_window_*` action names as needed. Also `Mod + Shift + wheel` moves the hovered/focused window forward/back, while `Mod + wheel` moves the camera.
+
+- recording (`Mod + R` / `Mod + Shift + P` pause) settings:
   ```toml
   record_resolution = [0, 0]     # [0, 0] = native output resolution
   record_fps = 0                  # 0 = compositor fps capped at 60
   record_audio = true             # system audio from default PulseAudio/PipeWire sink monitor
   ```
-  Capture is GPU-scaled to the chosen resolution before readback/encoding, so lower resolutions/fps reduce recording lag a lot. Audio is muxed as AAC; if no sink monitor is available it falls back to video-only. Pause freezes both video and audio capture to keep them in sync.
+  capture is GPU-scaled to the chosen resolution before readback/encoding, so lower resolutions/fps reduce recording lag a lot. Audio is muxed as AAC; if no sink monitor is available it falls back to video-only. Pause freezes both video and audio capture to keep them in sync.
 
-- Media keys are bound by default: `XF86AudioRaiseVolume` / `XF86AudioLowerVolume` / `XF86AudioMute` -> `volume_up` / `volume_down` / `volume_mute`, and `XF86MonBrightnessUp` / `XF86MonBrightnessDown` -> `brightness_up` / `brightness_down`. They work through `pactl` (or `wpctl`) and `brightnessctl` (or `/sys/class/backlight` fallback) and can be rebound like any other action.
+- media keys are bound by default: `XF86AudioRaiseVolume` / `XF86AudioLowerVolume` / `XF86AudioMute` -> `volume_up` / `volume_down` / `volume_mute`, and `XF86MonBrightnessUp` / `XF86MonBrightnessDown` -> `brightness_up` / `brightness_down`. They work through `pactl` (or `wpctl`) and `brightnessctl` (or `/sys/class/backlight` fallback) and can be rebound like any other action.
 
 the background fragment shader can declare these uniforms: `u_time`, `u_resolution`, `u_cam_pos`, `u_cam_yaw`, `u_cam_pitch`, `u_cam_dist`, `u_y_sign`, plus camera movement: `u_cam_vel` (vec3 velocity, units/sec), `u_cam_speed` / `u_move_speed` (float, its length), `u_cam_ang_vel` (vec2 yaw/pitch rates, rad/sec) and `u_cam_dist_vel` (float zoom rate). Shaders using `u_time` or the movement uniforms redraw every frame; others are cached and only re-render when the camera moves.
 

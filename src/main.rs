@@ -440,6 +440,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         // 3. Pin theater-fullscreen windows in front of the camera
         state.update_fullscreen_windows();
 
+        if state.overview_open {
+            state.refresh_overview_layout();
+        }
+
         let mut focus_needs_update = false;
         for (i, win) in state.windows.iter_mut().enumerate() {
             if !win.surface.alive() && !win.closing {
@@ -450,7 +454,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             let is_focused = i == state.focused_idx;
             let is_hovered = state.hovered_idx == Some(i);
-            win.step_anim(dt, is_focused, is_hovered);
+            win.step_anim(dt, is_focused, is_hovered, state.overview_open);
         }
 
         let prev_win_len = state.windows.len();

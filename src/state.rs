@@ -213,6 +213,7 @@ pub(crate) struct State {
     pub running: bool,
     pub start_time: Instant,
     pub ring_menu: RingMenu,
+    pub overview_open: bool,
     ring_slider_drag: Option<usize>,
     pub dnd_icon: Option<WlSurface>,
     pub dnd_icon_cache: Option<(Size<i32, BufferCoord>, GlesTexture)>,
@@ -346,6 +347,7 @@ impl State {
             running: true,
             start_time: Instant::now(),
             ring_menu: RingMenu::new(),
+            overview_open: false,
             ring_slider_drag: None,
             dnd_icon: None,
             dnd_icon_cache: None,
@@ -644,6 +646,129 @@ impl State {
             win.orientation = (Quat::from_rotation_y(-yaw) * Quat::from_rotation_x(pitch)).normalize();
             win.vel = Vec3::ZERO;
             win.ang_vel = Vec3::ZERO;
+        }
+    }
+
+    pub fn toggle_overview(&mut self) {
+        self.set_overview(!self.overview_open);
+    }
+
+    /// Overview shows every window shrunk into a camera-facing grid so all
+    /// fit on screen at once. This is purely visual: layout() writes only
+    /// the per-window overview slots (blended in scene.rs); real pos,
+    /// orientation and size are never modified, so closing the overview
+    /// (or picking a window) lands everything exactly where it was.
+    pub fn set_overview(&mut self, open: bool) {
+        if self.overview_open == open {
+            return;
+        }
+        self.overview_open = open;
+        self.manipulated_win = None;
+        self.space_pressed = false;
+        if open {
+            self.ring_menu.close();
+            self.ring_slider_drag = None;
+            self.refresh_overview_layout();
+            // Stagger the flight out (and, reversed, back in).
+            let mut ord = 0usize;
+            for win in &mut self.windows {
+                if !win.closing && win.surface.alive() {
+                    win.ov_delay = ord as f32 * 0.04;
+                    ord += 1;
+                }
+            }
+        } else {
+            let mut rev: Vec<usize> = self
+                .windows
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| !w.closing && w.surface.alive())
+                .map(|(i, _)| i)
+                .collect();
+            rev.reverse();
+            for (ord, idx) in rev.into_iter().enumerate() {
+                self.windows[idx].ov_delay = ord as f32 * 0.022;
+            }
+        }
+    }
+
+    /// Recompute each open window's overview grid slot from the actual
+    /// (smoothed) camera, so slots stay screen-aligned and move rigidly
+    /// with the view. Called on toggle and once per frame while the
+    /// overview is open, so windows spawning/resizing during it join/leave
+    /// the grid smoothly.
+    pub fn refresh_overview_layout(&mut self) {
+        let size = self.backend.size();
+        if size.w <= 0 || size.h <= 0 {
+            return;
+        }
+        let eligible: Vec<usize> = self
+            .windows
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| !w.closing && w.surface.alive())
+            .map(|(i, _)| i)
+            .collect();
+        let n = eligible.len();
+        if n == 0 {
+            return;
+        }
+
+        let fwd = dir_from_yaw_pitch(self.cam_yaw, self.cam_pitch);
+        let right = {
+            let r = fwd.cross(Vec3::Y);
+            if r.length_squared() > 1e-6 { r.normalize() } else { Vec3::X }
+        };
+        let up = right.cross(fwd).normalize();
+        let cam = self.cam_pos;
+        let quat = (Quat::from_rotation_y(-self.cam_yaw)
+            * Quat::from_rotation_x(self.cam_pitch))
+        .normalize();
+
+        // Grid plane a fixed distance in front of the camera; pick the
+        // column count whose fitted thumbnails cover the most area.
+        let dist = 3.4_f32;
+        let aspect = size.w as f32 / size.h as f32;
+        let avail_h = 2.0 * dist * (FOV_Y_DEG * 0.5).to_radians().tan() * 0.90;
+        let avail_w = avail_h * aspect;
+        let world_size = |w: &Window3D| {
+            (
+                (w.target_scale.0 * QUAD_HALF_W * 2.0).max(0.05),
+                (w.target_scale.1 * QUAD_HALF_H * 2.0).max(0.05),
+            )
+        };
+        let mut best: Option<(usize, usize, f32)> = None;
+        for cols in 1..=n {
+            let rows = n.div_ceil(cols);
+            let cell_w = avail_w / cols as f32;
+            let cell_h = avail_h / rows as f32;
+            let mut score = 0.0_f32;
+            for &idx in &eligible {
+                let (ww, wh) = world_size(&self.windows[idx]);
+                let k = (cell_w * 0.88 / ww).min(cell_h * 0.88 / wh).min(1.0);
+                score += ww * k * wh * k;
+            }
+            if best.map_or(true, |(_, _, s)| score > s + 1e-6) {
+                best = Some((cols, rows, score));
+            }
+        }
+        let (cols, rows, _) = best.unwrap();
+
+        for (slot, &idx) in eligible.iter().enumerate() {
+            let col = slot % cols;
+            let row = slot / cols;
+            let in_row = (n - row * cols).min(cols);
+            let cell_w = avail_w / cols as f32;
+            let cell_h = avail_h / rows as f32;
+            let x_off = (col as f32 - (in_row - 1) as f32 * 0.5) * cell_w;
+            let y_off = ((rows - 1) as f32 * 0.5 - row as f32) * cell_h;
+            let win = &mut self.windows[idx];
+            let (ww, wh) = world_size(win);
+            let k = (cell_w * 0.88 / ww).min(cell_h * 0.88 / wh).min(1.0);
+            win.ov_pos = cam + right * x_off + up * y_off + fwd * dist;
+            win.ov_quat = quat;
+            win.ov_scale = (win.target_scale.0 * k, win.target_scale.1 * k);
+            win.ov_lift_dir = -fwd;
         }
     }
 
@@ -969,6 +1094,8 @@ impl State {
                 self.screenshot_requested = true;
             }
             Action::RegionScreenshot => {
+                self.set_overview(false);
+                self.ring_menu.close();
                 if self.region_screenshot_active {
                     // Pressing the bind again toggles selection off.
                     self.cancel_region_screenshot();
@@ -1077,6 +1204,15 @@ impl State {
                 }
                 self.ring_slider_drag = None;
                 self.ring_menu.toggle();
+                if self.ring_menu.open {
+                    self.set_overview(false);
+                }
+            }
+            Action::Overview => {
+                if self.region_screenshot_active {
+                    self.cancel_region_screenshot();
+                }
+                self.toggle_overview();
             }
             Action::VolumeUp => ring::step_audio(&self.socket_name, 5),
             Action::VolumeDown => ring::step_audio(&self.socket_name, -5),
@@ -1267,7 +1403,13 @@ impl State {
     fn process_pointer_move(&mut self, dx: f32, dy: f32) {
         let sens = self.config.mouse_sens;
 
-        if let Some(action) = self.active_mouse_action() {
+        // In the overview the grid owns the pointer: no camera/window drags,
+        // just hover highlighting (handled by the raycast tail below).
+        if let Some(action) = if self.overview_open {
+            None
+        } else {
+            self.active_mouse_action()
+        } {
             match action {
                 MouseAction::CameraLook => {
                     self.manipulated_win = None;
@@ -1714,6 +1856,27 @@ InputEvent::PointerMotionAbsolute { event } => {
             self.handle_ring_button(code, state);
             return;
         }
+
+        if self.overview_open {
+            // Click a thumbnail to fly to that window; click elsewhere
+            // (or right-click) to just leave the overview. The press is
+            // swallowed either way so no stray click reaches a client.
+            if state == ButtonState::Pressed {
+                self.swallowed_buttons.insert(code);
+                if code == 0x110 {
+                    if let Some(RaycastHit::Window { idx, .. }) = self.raycast_target() {
+                        self.focus_window_index(idx);
+                    }
+                    self.set_overview(false);
+                } else if code == 0x111 {
+                    self.set_overview(false);
+                }
+            } else {
+                self.swallowed_buttons.remove(&code);
+                self.held_buttons.remove(&code);
+            }
+            return;
+        }
         if state == ButtonState::Released {
             self.ring_slider_drag = None;
         }
@@ -2087,6 +2250,10 @@ InputEvent::PointerMotionAbsolute { event } => {
                                             state.screenshot_requested = true;
                                         }
                                     }
+                                    return FilterResult::Intercept(());
+                                }
+                                if state.overview_open && sym == Keysym::Escape {
+                                    state.set_overview(false);
                                     return FilterResult::Intercept(());
                                 }
                                 if (Keysym::XF86_Switch_VT_1.raw()..=Keysym::XF86_Switch_VT_12.raw())

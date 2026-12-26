@@ -89,6 +89,18 @@ pub(crate) struct Window3D {
     pub drag_bank: f32,
     pub drag_pitch_vel: f32,
     pub phase: f32,
+
+    // Overview mode: a purely visual placement (grid slot in front of the
+    // camera) blended in by an underdamped spring. The window's real
+    // pos/orientation/size are never touched by the overview.
+    pub ov_x: f32,
+    pub ov_vel: f32,
+    pub ov_target: f32,
+    pub ov_delay: f32,
+    pub ov_pos: Vec3,
+    pub ov_quat: Quat,
+    pub ov_scale: (f32, f32),
+    pub ov_lift_dir: Vec3,
 }
 
 impl Window3D {
@@ -129,6 +141,14 @@ impl Window3D {
             drag_bank: 0.0,
             drag_pitch_vel: 0.0,
             phase,
+            ov_x: 0.0,
+            ov_vel: 0.0,
+            ov_target: 0.0,
+            ov_delay: 0.0,
+            ov_pos: pos,
+            ov_quat: orientation,
+            ov_scale: (1.0, 1.0),
+            ov_lift_dir: -dir_from_yaw_pitch(yaw, pitch),
         };
         win.update_size(w, h);
         win.cur_scale = (win.target_scale.0 * 0.1, win.target_scale.1 * 0.1);
@@ -217,7 +237,7 @@ impl Window3D {
         }
     }
 
-    pub fn step_anim(&mut self, dt: f32, is_focused: bool, is_hovered: bool) {
+    pub fn step_anim(&mut self, dt: f32, is_focused: bool, is_hovered: bool, overview: bool) {
         let target_fs = if self.is_fullscreen && !self.closing {
             1.0
         } else {
@@ -239,6 +259,22 @@ impl Window3D {
             (0.0, 0.0)
         };
 
+        // Overview spring: underdamped, so windows overshoot their grid
+        // slot slightly and settle back with a bounce.
+        self.ov_target = if overview && !self.closing { 1.0 } else { 0.0 };
+        if self.ov_delay > 0.0 {
+            self.ov_delay = (self.ov_delay - dt).max(0.0);
+        } else if self.ov_x != self.ov_target || self.ov_vel != 0.0 {
+            let k = 72.0_f32;
+            let c = 9.5_f32;
+            self.ov_vel += (k * (self.ov_target - self.ov_x) - c * self.ov_vel) * dt;
+            self.ov_x += self.ov_vel * dt;
+            if (self.ov_target - self.ov_x).abs() < 0.0015 && self.ov_vel.abs() < 0.02 {
+                self.ov_x = self.ov_target;
+                self.ov_vel = 0.0;
+            }
+        }
+
         // Fully settled: every approach() below is a no-op and neither
         // animation clock advances, so skip the exp() rates entirely.
         // (Mirrors is_settled(); the wobble in transform_parts is a pure
@@ -252,6 +288,8 @@ impl Window3D {
             && self.hover_tilt == goal_tilt
             && self.drag_bank == 0.0
             && self.drag_pitch_vel == 0.0
+            && self.ov_delay <= 0.0
+            && self.ov_x == self.ov_target
         {
             return;
         }
@@ -287,6 +325,9 @@ impl Window3D {
             return false;
         }
         if self.vel != Vec3::ZERO || self.ang_vel != Vec3::ZERO {
+            return false;
+        }
+        if self.ov_delay > 0.0 || self.ov_x != self.ov_target {
             return false;
         }
         let target_fs = if self.is_fullscreen && !self.closing {
@@ -378,11 +419,30 @@ impl Window3D {
         let scale_mult = spawn_e.max(0.01)
             * (1.0 - close_e).max(0.0)
             * (1.0 + self.focus_anim * 0.035 * wobble_damp);
-        let scale = Vec3::new(
+        let mut scale = Vec3::new(
             self.cur_scale.0 * scale_mult,
             self.cur_scale.1 * scale_mult,
             1.0,
         );
+
+        // Overview: fly to the grid slot, flatten facing the camera, and
+        // shrink to fit just for the overview. `ov_x` overshoots past 1 on
+        // entry/exit (spring), which extrapolates the position slightly
+        // beyond the slot for a bouncy settle; rotation/scale use the
+        // clamped value. Hovered windows lift toward the camera a touch.
+        if self.ov_x.abs() > 0.0005 || self.ov_target > 0.5 {
+            let e_pos = self.ov_x;
+            let e_rot = self.ov_x.clamp(0.0, 1.0);
+            let ov_mult = spawn_e.max(0.01)
+                * (1.0 - close_e).max(0.0)
+                * (1.0 + self.hover_anim * 0.07 * e_rot);
+            let ov_scale = Vec3::new(self.ov_scale.0 * ov_mult, self.ov_scale.1 * ov_mult, 1.0);
+            scale = scale.lerp(ov_scale, e_rot);
+            let lifted = self.ov_pos + self.ov_lift_dir * (self.hover_anim * 0.12 * e_rot);
+            let pos = pos.lerp(lifted, e_pos);
+            let rot = rot.slerp(self.ov_quat, e_rot);
+            return (pos, rot, scale);
+        }
 
         (pos, rot, scale)
     }

@@ -33,6 +33,7 @@ pub(crate) enum Action {
     SnapTile,
     ReloadConfig,
     RingMenu,
+    Overview,
     VolumeUp,
     VolumeDown,
     VolumeMute,
@@ -345,7 +346,7 @@ mouse_bind = Mod + C, none, rotate_z
 #   resize_up, resize_down, resize_left, resize_right,
 #   zoom_in, zoom_out, reset_view,
 #   fullscreen, stretch_screen, snap_tile,
-#   ring_menu, volume_up, volume_down, volume_mute,
+#   ring_menu, overview, volume_up, volume_down, volume_mute,
 #   brightness_up, brightness_down,
 #   move_window_left, move_window_right, move_window_up, move_window_down,
 #   move_window_forward, move_window_back,
@@ -374,6 +375,7 @@ bind = Mod, equal, zoom_in
 bind = Mod, minus, zoom_out
 bind = Mod, 0, reset_view
 bind = Mod + Alt, Space, ring_menu
+bind = Mod, O, overview
 bind = None, XF86AudioRaiseVolume, volume_up
 bind = None, XF86AudioLowerVolume, volume_down
 bind = None, XF86AudioMute, volume_mute
@@ -417,6 +419,7 @@ fn default_binds() -> Vec<Keybind> {
         ("Mod", "minus", "zoom_out"),
         ("Mod", "0", "reset_view"),
         ("Mod + Alt", "Space", "ring_menu"),
+        ("Mod", "O", "overview"),
         ("None", "XF86AudioRaiseVolume", "volume_up"),
         ("None", "XF86AudioLowerVolume", "volume_down"),
         ("None", "XF86AudioMute", "volume_mute"),
@@ -617,6 +620,14 @@ fn migrate_old_config(path: &std::path::Path, existing: &str) {
     });
     if has_bind_lines && !has_ring_bind {
         additions.push("bind = Mod + Alt, Space, ring_menu".to_string());
+    }
+    let has_overview_bind = existing.lines().any(|line| {
+        let l = strip_comment(line).trim().to_ascii_lowercase();
+        l.starts_with("bind")
+            && (l.contains("overview") || l.contains("expose"))
+    });
+    if has_bind_lines && !has_overview_bind {
+        additions.push("bind = Mod, O, overview".to_string());
     }
     if has_bind_lines {
         let has_action = |act: &str| {
@@ -1343,6 +1354,9 @@ fn parse_action(s: &str) -> Option<Action> {
         "snap_tile" | "snap" | "tile_snap" => Some(Action::SnapTile),
         "reload_config" | "reload" => Some(Action::ReloadConfig),
         "ring_menu" | "ringmenu" | "radial_menu" | "menu" => Some(Action::RingMenu),
+        "overview" | "expose" | "window_overview" | "show_windows" | "overview_mode" => {
+            Some(Action::Overview)
+        }
         "volume_up" | "volup" | "volumeup" | "audio_up" | "raise_volume" => {
             Some(Action::VolumeUp)
         }
@@ -1559,6 +1573,14 @@ autostart = [
         assert!(default_binds()
             .iter()
             .any(|b| b.action == Action::RingMenu));
+        let cfg = parse_config("bind = Mod, O, overview\n", std::path::Path::new("/tmp"));
+        assert!(cfg
+            .binds
+            .iter()
+            .any(|b| b.action == Action::Overview));
+        assert!(default_binds()
+            .iter()
+            .any(|b| b.action == Action::Overview));
         for act in [
             Action::VolumeUp,
             Action::VolumeDown,

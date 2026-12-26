@@ -1886,7 +1886,7 @@ impl Gl3dPipeline {
                 gl.uniform_3_f32(Some(loc), 0.02, 0.02, 0.05);
             }
             if let Some(ref loc) = self.u_alpha {
-                gl.uniform_1_f32(Some(loc), 0.40);
+                gl.uniform_1_f32(Some(loc), 0.40 * view.anim.fade.clamp(0.0, 1.0));
             }
             gl.draw_elements(glow::TRIANGLES, 6, glow::UNSIGNED_INT, 0);
 
@@ -2383,9 +2383,16 @@ pub(crate) fn render_3d_offscreen(
     // A theater-fullscreen window covers the whole viewport; while it is on
     // screen we can skip the expensive animated background shader and any
     // windows fully hidden behind it.
-    let fullscreen_cover = windows
+    // In the overview every window is on screen as a thumbnail, so a
+    // theater-fullscreen window must not cover/hide the rest of the grid.
+    let overview_fade = windows
         .iter()
-        .any(|w| w.is_fullscreen && !w.closing && w.alpha() > 0.9);
+        .map(|w| w.ov_x.clamp(0.0, 1.0))
+        .fold(0.0_f32, f32::max);
+    let fullscreen_cover = overview_fade <= 0.02
+        && windows
+            .iter()
+            .any(|w| w.is_fullscreen && !w.closing && w.alpha() > 0.9);
 
     for win in windows.iter_mut() {
         if fullscreen_cover && !win.is_fullscreen {
@@ -2757,6 +2764,29 @@ pub(crate) fn render_3d_offscreen(
         }
         if let Some(ref loc) = pipeline.u_time {
             gl.uniform_1_f32(Some(loc), elapsed_secs);
+        }
+
+        // Overview: dim only the backdrop (drawn here, under the windows)
+        // so the thumbnails stay bright like in classic exposé views.
+        if overview_fade > 0.003 {
+            let scrim_mvp = Mat4::from_scale_rotation_translation(
+                Vec3::new(1.0 / QUAD_HALF_W, 1.0 / QUAD_HALF_H, 1.0),
+                Quat::IDENTITY,
+                Vec3::ZERO,
+            );
+            if let Some(ref loc) = pipeline.u_mvp {
+                gl.uniform_matrix_4_f32_slice(Some(loc), false, &scrim_mvp.to_cols_array());
+            }
+            if let Some(ref loc) = pipeline.u_mode {
+                gl.uniform_1_i32(Some(loc), 4);
+            }
+            if let Some(ref loc) = pipeline.u_color {
+                gl.uniform_3_f32(Some(loc), 0.01, 0.01, 0.03);
+            }
+            if let Some(ref loc) = pipeline.u_alpha {
+                gl.uniform_1_f32(Some(loc), 0.55 * overview_fade);
+            }
+            gl.draw_elements(glow::TRIANGLES, 6, glow::UNSIGNED_INT, 0);
         }
 
         for dc in draw_calls {

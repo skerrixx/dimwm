@@ -1171,8 +1171,39 @@ pub(crate) struct RingLayout {
     pub app_cells: Vec<Rect>,
 }
 
+/// Per-frame animation snapshot consumed by the rasterizer. All easings are
+/// in "appear" space: 0 = hidden/at-center, 1 = settled final state, values
+/// slightly above 1 mean the characteristic overshoot of a bounce.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RingAnim {
+    /// Scrim fade-in (0..1, no overshoot).
+    pub fade: f32,
+    /// Center disc pop.
+    pub center_e: f32,
+    /// Hover spring value for the center disc.
+    pub center_hover: f32,
+    /// Staggered fly-out-from-center easings, one per ring item.
+    pub open1: Vec<f32>,
+    pub open2: Vec<f32>,
+    /// Hover springs (underdamped: overshoot = bounce), one per ring item.
+    pub hover1: Vec<f32>,
+    pub hover2: Vec<f32>,
+    /// App-panel cell entrances, one per visible entry.
+    pub panel_e: Vec<f32>,
+    /// 0..1 pulse phase for attention (needs-attention) tray items.
+    pub pulse: f32,
+}
+
+fn ease_out_back(x: f32) -> f32 {
+    let c1 = 1.70158;
+    let c3 = c1 + 1.0;
+    let t = x.clamp(0.0, 1.0) - 1.0;
+    1.0 + c3 * t * t * t + c1 * t * t
+}
+
 pub(crate) struct RingView {
     pub layout: RingLayout,
+    pub anim: RingAnim,
     pub clock: String,
     pub date: String,
     pub ring1: Vec<Ring1Entry>,
@@ -1204,6 +1235,13 @@ pub(crate) struct RingMenu {
     audio_pending: Option<(i32, Instant)>,
     brightness_pending: Option<(i32, Instant)>,
     dirty: bool,
+    opened_at: Option<Instant>,
+    panel_at: Option<Instant>,
+    /// Hover springs keyed by (kind, index): kind 0 = ring1, 1 = ring2,
+    /// 2 = center. Value = (spring position, spring velocity).
+    springs: HashMap<(u8, usize), (f32, f32)>,
+    last_sync: Option<Instant>,
+    anim_dt: f32,
 }
 
 impl RingMenu {
@@ -1231,6 +1269,11 @@ impl RingMenu {
             audio_pending: None,
             brightness_pending: None,
             dirty: true,
+            opened_at: None,
+            panel_at: None,
+            springs: HashMap::new(),
+            last_sync: None,
+            anim_dt: 0.0,
         }
     }
 
@@ -1247,8 +1290,14 @@ impl RingMenu {
             self.last_window_sig.clear();
             self.data_version = self.monitor.version().wrapping_sub(1);
             self.monitor.set_active(true);
+            self.opened_at = Some(Instant::now());
+            self.panel_at = None;
+            self.springs.clear();
+            self.last_sync = None;
+            self.dirty = true;
         } else {
             self.monitor.set_active(false);
+            self.opened_at = None;
         }
     }
 
@@ -1258,12 +1307,16 @@ impl RingMenu {
         self.audio_pending = None;
         self.brightness_pending = None;
         self.monitor.set_active(false);
+        self.opened_at = None;
         self.dirty = true;
     }
 
     pub fn toggle_app_menu(&mut self) {
         self.app_menu_open = !self.app_menu_open;
         self.app_page = 0;
+        if self.app_menu_open {
+            self.panel_at = Some(Instant::now());
+        }
         self.dirty = true;
     }
 
@@ -1271,6 +1324,9 @@ impl RingMenu {
         if self.app_menu_open != open {
             self.app_menu_open = open;
             self.app_page = 0;
+            if open {
+                self.panel_at = Some(Instant::now());
+            }
             self.dirty = true;
         }
     }
@@ -1287,6 +1343,7 @@ impl RingMenu {
         let next = (self.app_page as i32 + delta).rem_euclid(pages as i32) as usize;
         if next != self.app_page {
             self.app_page = next;
+            self.panel_at = Some(Instant::now());
             self.dirty = true;
         }
     }
@@ -1444,6 +1501,11 @@ impl RingMenu {
         if !self.open {
             return 0;
         }
+        let now = Instant::now();
+        self.anim_dt = self
+            .last_sync
+            .map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.05));
+        self.last_sync = Some(now);
         let version = self.monitor.version();
         if version != self.data_version {
             self.data_version = version;
@@ -1495,6 +1557,28 @@ impl RingMenu {
             self.last_cursor = cursor;
             self.last_win_size = size_key;
             self.dirty = true;
+        }
+        // Keep re-rasterizing while any bounce is still in flight: the
+        // open stagger, hover springs, panel entrances, and the attention
+        // pulse all animate for a few hundred ms after their trigger.
+        if !self.dirty {
+            let open_animating = self
+                .opened_at
+                .map_or(false, |t| t.elapsed().as_secs_f32() < 1.15);
+            let panel_animating = self.app_menu_open
+                && self
+                    .panel_at
+                    .map_or(false, |t| t.elapsed().as_secs_f32() < 0.75);
+            let spring_animating = self.springs.values().any(|&(x, v)| {
+                (x.abs() > 0.002 && x.abs() < 0.998) || v.abs() > 0.02 || x < -0.002 || x > 1.002
+            });
+            let attention = self
+                .view
+                .as_ref()
+                .map_or(false, |v| v.ring1.iter().any(|e| e.attention));
+            if open_animating || panel_animating || spring_animating || attention {
+                self.dirty = true;
+            }
         }
         if self.dirty {
             self.rebuild(windows, focused_idx, cursor, win_size);
@@ -1753,8 +1837,79 @@ impl RingMenu {
             .map(|hit| hover_label(hit, &ring1, &ring2, &app_entries))
             .unwrap_or_default();
         self.hovered = hovered;
+
+        // Hover springs: underdamped, so a newly hovered item pops past its
+        // hover size and bounces back to it (~0.4s settle). Integrated in
+        // rebuild() because sync() forces a rebuild every frame while any
+        // spring is unsettled.
+        if let Some(hit) = hovered {
+            let key = match hit {
+                RingHit::Center => Some((2u8, 0usize)),
+                RingHit::Ring1(i) => Some((0u8, i)),
+                RingHit::Ring2(i) => Some((1u8, i)),
+                _ => None,
+            };
+            if let Some(key) = key {
+                self.springs.entry(key).or_insert((0.0, 0.0));
+            }
+        }
+        let spring_target = |key: &(u8, usize)| -> f32 {
+            match (key.0, hovered) {
+                (0, Some(RingHit::Ring1(i))) if i == key.1 => 1.0,
+                (1, Some(RingHit::Ring2(i))) if i == key.1 => 1.0,
+                (2, Some(RingHit::Center)) if key.1 == 0 => 1.0,
+                _ => 0.0,
+            }
+        };
+        let dt = self.anim_dt.clamp(0.0, 0.05);
+        if dt > 0.0 {
+            self.springs.retain(|key, (x, v)| {
+                let t = spring_target(key);
+                *v += (220.0 * (t - *x) - 11.0 * *v) * dt;
+                *x += *v * dt;
+                if (t - *x).abs() < 0.002 && v.abs() < 0.02 {
+                    *x = t;
+                    *v = 0.0;
+                }
+                !(*x == 0.0 && *v == 0.0)
+            });
+        }
+
+        // Animation snapshot for the rasterizer: staggered fly-out from the
+        // center on open, spring values, panel cell entrances, pulse phase.
+        let open_elapsed = self
+            .opened_at
+            .map_or(99.0, |t| t.elapsed().as_secs_f32());
+        let panel_elapsed = self
+            .panel_at
+            .map_or(99.0, |t| t.elapsed().as_secs_f32());
+        let stag = |i: usize, base: f32, step: f32| {
+            ease_out_back(((open_elapsed - base - i as f32 * step) / 0.55).clamp(0.0, 1.0))
+        };
+        let spring_at = |kind: u8, i: usize| {
+            self.springs.get(&(kind, i)).map_or(0.0, |s| s.0)
+        };
+        let anim = RingAnim {
+            fade: (open_elapsed / 0.35).clamp(0.0, 1.0),
+            center_e: ease_out_back((open_elapsed / 0.45).clamp(0.0, 1.0)),
+            center_hover: spring_at(2, 0),
+            open1: (0..ring1.len()).map(|i| stag(i, 0.0, 0.045)).collect(),
+            open2: (0..ring2.len()).map(|i| stag(i, 0.10, 0.030)).collect(),
+            hover1: (0..ring1.len()).map(|i| spring_at(0, i)).collect(),
+            hover2: (0..ring2.len()).map(|i| spring_at(1, i)).collect(),
+            panel_e: (0..app_entries.len())
+                .map(|i| {
+                    ease_out_back(
+                        ((panel_elapsed - i as f32 * 0.04) / 0.40).clamp(0.0, 1.0),
+                    )
+                })
+                .collect(),
+            pulse: 0.5 + 0.5 * (open_elapsed * 7.0).sin(),
+        };
+
         self.view = Some(RingView {
             layout,
+            anim,
             clock,
             date,
             ring1,
@@ -2385,6 +2540,9 @@ impl Canvas {
         }
         let knob_x = x + fill_w;
         let kr = if hovered { 5.6 } else { 4.8 };
+        if hovered {
+            self.stroke_circle(knob_x, cy, kr + 2.6, 1.8, rgb, 0.45);
+        }
         self.fill_circle(knob_x, cy, kr + 1.2, [14, 17, 27], 0.85);
         self.fill_circle(knob_x, cy, kr, [245, 248, 255], 1.0);
         self.stroke_circle(knob_x, cy, kr, 1.2, rgb, 0.9);
@@ -2592,25 +2750,47 @@ pub(crate) fn rasterize(view: &RingView) -> Vec<u8> {
         return c.buf;
     }
 
-    // Subtle ring guides.
-    c.stroke_circle(l.cx, l.cy, l.ring1_r, 1.5, BORDER_COLOR, 0.16);
-    if !view.ring2.is_empty() {
-        c.stroke_circle(l.cx, l.cy, l.ring2_r, 1.5, BORDER_COLOR, 0.14);
+    let fade = view.anim.fade.clamp(0.0, 1.0);
+    // Subtle dotted ring guides (fade in with the menu).
+    for (ring_r, base_alpha) in [(l.ring1_r, 0.22_f32), (l.ring2_r, 0.18_f32)] {
+        if ring_r <= 0.0 {
+            continue;
+        }
+        let dots = 56usize;
+        for k in 0..dots {
+            let a = k as f32 * std::f32::consts::TAU / dots as f32;
+            c.fill_circle(
+                l.cx + a.cos() * ring_r,
+                l.cy + a.sin() * ring_r,
+                1.5,
+                BORDER_COLOR,
+                base_alpha * fade,
+            );
+        }
     }
 
     // --- Center circle -----------------------------------------------------
     let center_hover = view.hovered == Some(RingHit::Center);
-    c.fill_circle(l.cx, l.cy, l.center_r, [17, 20, 31], 0.94);
+    let hs = view.anim.center_hover;
+    // Pop-in scale from the open bounce (overshoots slightly past 1).
+    let cr = l.center_r * (0.35 + 0.65 * view.anim.center_e).max(0.05) * (1.0 + 0.06 * hs);
+    let ca = fade.min(1.0);
+    c.fill_circle(l.cx + 3.0, l.cy + 6.0, cr, [0, 0, 0], 0.38 * ca);
+    c.fill_circle(l.cx, l.cy, cr, [17, 20, 31], 0.94 * ca);
+    c.fill_circle(l.cx, l.cy - cr * 0.16, cr * 0.82, [34, 41, 60], 0.45 * ca);
     c.stroke_circle(
         l.cx,
         l.cy,
-        l.center_r,
-        if center_hover { 3.5 } else { 2.2 },
+        cr,
+        2.2 + 1.3 * hs.max(0.0),
         if center_hover { HOVER_COLOR } else { BORDER_COLOR },
-        if center_hover { 1.0 } else { 0.72 },
+        (if center_hover { 1.0 } else { 0.72 }) * ca,
     );
-    if center_hover {
-        c.stroke_circle(l.cx, l.cy, l.center_r + 4.0, 2.0, HOVER_COLOR, 0.40);
+    // Inner decorative ring.
+    c.stroke_circle(l.cx, l.cy, cr - 11.0, 1.2, BORDER_COLOR, 0.28 * ca);
+    if hs > 0.01 {
+        c.stroke_circle(l.cx, l.cy, cr + 4.5, 2.0, HOVER_COLOR, 0.45 * hs.clamp(0.0, 1.0) * ca);
+        c.stroke_circle(l.cx, l.cy, cr + 9.0, 1.6, HOVER_COLOR, 0.16 * hs.clamp(0.0, 1.0) * ca);
     }
 
     // App menu grid button.
@@ -2622,7 +2802,7 @@ pub(crate) fn rasterize(view: &RingView) -> Vec<u8> {
         for col in 0..3 {
             let x = gx + (col as f32 - 1.0) * (cell + gap) - cell * 0.5;
             let y = gy + (row as f32 - 1.0) * (cell + gap) - cell * 0.5;
-            c.fill_round_rect(x, y, cell, cell, 1.2, if center_hover { HOVER_COLOR } else { BORDER_COLOR }, 0.95);
+            c.fill_round_rect(x, y, cell, cell, 1.2, if center_hover { HOVER_COLOR } else { BORDER_COLOR }, 0.95 * ca);
         }
     }
     let cx_i = l.cx as i32;
@@ -2632,7 +2812,7 @@ pub(crate) fn rasterize(view: &RingView) -> Vec<u8> {
         1,
         if view.app_menu_open { "CLOSE APPS" } else { "APPS" },
         TEXT_DIM,
-        0.95,
+        0.95 * ca,
         (l.center_r * 1.7) as i32,
     );
     c.draw_text_centered(
@@ -2641,7 +2821,7 @@ pub(crate) fn rasterize(view: &RingView) -> Vec<u8> {
         2,
         &view.clock,
         TEXT_MAIN,
-        1.0,
+        1.0 * ca,
         (l.center_r * 1.7) as i32,
     );
     c.draw_text_centered(
@@ -2650,7 +2830,7 @@ pub(crate) fn rasterize(view: &RingView) -> Vec<u8> {
         1,
         &view.date,
         TEXT_DIM,
-        0.95,
+        0.95 * ca,
         (l.center_r * 1.7) as i32,
     );
     if !view.hover_text.is_empty() && view.hovered != Some(RingHit::Center) {
@@ -2660,44 +2840,65 @@ pub(crate) fn rasterize(view: &RingView) -> Vec<u8> {
             1,
             &view.hover_text,
             [210, 225, 240],
-            0.9,
+            0.9 * ca,
             (l.center_r * 1.7) as i32,
         );
     }
 
     // --- First ring: tray + system indicators ------------------------------
     for (i, entry) in view.ring1.iter().enumerate() {
-        let Some(&(x, y)) = l.ring1_pos.get(i) else { continue };
+        let Some(&(fx, fy)) = l.ring1_pos.get(i) else { continue };
         let hovered = view.hovered == Some(RingHit::Ring1(i));
-        let r = l.ring1_item_r;
-        c.fill_circle(x, y, r, BG_ITEM, 0.94);
-        c.stroke_circle(
-            x,
-            y,
-            r,
-            if hovered { 3.0 } else { 2.0 },
-            if hovered {
-                HOVER_COLOR
-            } else if entry.attention {
-                [250, 200, 120]
-            } else {
-                BORDER_COLOR
-            },
-            if hovered { 1.0 } else { 0.62 },
-        );
-        if hovered {
-            c.stroke_circle(x, y, r + 3.0, 1.8, HOVER_COLOR, 0.4);
+        // Open bounce: items fly out from the center with a stagger and
+        // overshoot, then settle. Hover spring scales the disc up (+glow).
+        let e = view.anim.open1.get(i).copied().unwrap_or(1.0);
+        let hs = view.anim.hover1.get(i).copied().unwrap_or(0.0);
+        let x = l.cx + (fx - l.cx) * e;
+        let y = l.cy + (fy - l.cy) * e;
+        let ia = e.clamp(0.0, 1.0);
+        let r = l.ring1_item_r * (0.35 + 0.65 * e).max(0.05) * (1.0 + 0.20 * hs);
+        let hsc = hs.clamp(0.0, 1.0);
+        // Soft shadow + face with a lighter top (cheap vertical gradient).
+        c.fill_circle(x + 2.5, y + 4.5, r, [0, 0, 0], 0.34 * ia);
+        c.fill_circle(x, y, r, BG_ITEM, 0.94 * ia);
+        c.fill_circle(x, y - r * 0.18, r * 0.80, [38, 45, 66], 0.50 * ia);
+        c.arc(x, y, r * 0.76, -2.35, -0.79, 2.0, [255, 255, 255], 0.16 * ia);
+        let (border, border_a) = if hovered {
+            (HOVER_COLOR, 1.0)
+        } else if entry.attention {
+            ([250, 200, 120], 0.60 + 0.40 * view.anim.pulse)
+        } else {
+            (BORDER_COLOR, 0.62)
+        };
+        c.stroke_circle(x, y, r, 2.0 + 1.2 * hs.max(0.0), border, border_a * ia);
+        if entry.attention && !hovered {
+            c.stroke_circle(x, y, r + 4.0, 1.8, [250, 200, 120], 0.35 * view.anim.pulse * ia);
+        }
+        if hs > 0.01 {
+            c.stroke_circle(x, y, r + 3.5, 2.2, HOVER_COLOR, 0.45 * hsc * ia);
+            c.stroke_circle(x, y, r + 8.0, 1.6, HOVER_COLOR, 0.16 * hsc * ia);
         }
         c.draw_system_icon(entry, x, y, r, hovered);
-        if !entry.label.is_empty() {
-            let label_y = (y + r + 5.0) as i32;
+        if !entry.label.is_empty() && ia > 0.05 {
+            // Readable pill behind the label.
+            let label_w = Canvas::text_width(&entry.label, 1, entry.label.chars().count()) as f32;
+            let label_y = y + r + 6.0;
+            c.fill_round_rect(
+                x - label_w * 0.5 - 6.0,
+                label_y - 2.0,
+                label_w + 12.0,
+                12.0,
+                6.0,
+                [10, 12, 20],
+                0.55 * ia,
+            );
             c.draw_text_centered(
                 x as i32,
-                label_y,
+                label_y as i32,
                 1,
                 &entry.label,
                 if hovered { TEXT_MAIN } else { TEXT_DIM },
-                0.95,
+                0.95 * ia,
                 (r * 3.2) as i32,
             );
         }
@@ -2705,9 +2906,15 @@ pub(crate) fn rasterize(view: &RingView) -> Vec<u8> {
 
     // --- Second ring: running application icons ----------------------------
     for (i, entry) in view.ring2.iter().enumerate() {
-        let Some(&(x, y)) = l.ring2_pos.get(i) else { continue };
+        let Some(&(fx, fy)) = l.ring2_pos.get(i) else { continue };
         let hovered = view.hovered == Some(RingHit::Ring2(i));
-        let r = l.ring2_item_r;
+        let e = view.anim.open2.get(i).copied().unwrap_or(1.0);
+        let hs = view.anim.hover2.get(i).copied().unwrap_or(0.0);
+        let x = l.cx + (fx - l.cx) * e;
+        let y = l.cy + (fy - l.cy) * e;
+        let ia = e.clamp(0.0, 1.0);
+        let r = l.ring2_item_r * (0.35 + 0.65 * e).max(0.05) * (1.0 + 0.22 * hs);
+        let hsc = hs.clamp(0.0, 1.0);
         let ring_col = if hovered {
             HOVER_COLOR
         } else if entry.focused {
@@ -2715,17 +2922,25 @@ pub(crate) fn rasterize(view: &RingView) -> Vec<u8> {
         } else {
             BORDER_COLOR
         };
-        c.fill_circle(x, y, r, BG_ITEM, 0.95);
+        c.fill_circle(x + 2.5, y + 4.5, r, [0, 0, 0], 0.34 * ia);
+        c.fill_circle(x, y, r, BG_ITEM, 0.95 * ia);
+        c.fill_circle(x, y - r * 0.18, r * 0.80, [38, 45, 66], 0.50 * ia);
+        c.arc(x, y, r * 0.76, -2.35, -0.79, 2.0, [255, 255, 255], 0.16 * ia);
         c.stroke_circle(
             x,
             y,
             r,
-            if hovered || entry.focused { 3.0 } else { 1.8 },
+            (if hovered || entry.focused { 2.6 } else { 1.8 }) + 1.1 * hs.max(0.0),
             ring_col,
-            if hovered || entry.focused { 1.0 } else { 0.55 },
+            (if hovered || entry.focused { 1.0 } else { 0.55 }) * ia,
         );
-        if hovered {
-            c.stroke_circle(x, y, r + 3.0, 1.8, HOVER_COLOR, 0.4);
+        if hs > 0.01 {
+            c.stroke_circle(x, y, r + 3.5, 2.2, HOVER_COLOR, 0.45 * hsc * ia);
+            c.stroke_circle(x, y, r + 8.0, 1.6, HOVER_COLOR, 0.16 * hsc * ia);
+        }
+        if entry.focused && ia > 0.05 {
+            // Marker dot for the focused window, just outside its disc.
+            c.fill_circle(x, y + r + 6.0, 2.6, [170, 240, 220], 0.9 * ia);
         }
         if let Some(ref icon) = entry.icon {
             c.draw_icon(icon, x, y, r * 0.74);
@@ -2746,8 +2961,12 @@ pub(crate) fn rasterize(view: &RingView) -> Vec<u8> {
 fn draw_app_menu(c: &mut Canvas, view: &RingView) {
     let l = &view.layout;
     let p = l.panel;
+    // Drop shadow + a soft top sheen for depth.
+    c.fill_round_rect(p.x + 5.0, p.y + 9.0, p.w, p.h, 18.0, [0, 0, 0], 0.40);
     c.fill_round_rect(p.x, p.y, p.w, p.h, 18.0, [17, 20, 31], 0.97);
+    c.fill_round_rect(p.x + 3.0, p.y + 3.0, p.w - 6.0, 54.0, 15.0, [36, 43, 62], 0.35);
     c.stroke_round_rect(p.x, p.y, p.w, p.h, 18.0, 2.2, BORDER_COLOR, 0.82);
+    c.line(p.x + 24.0, p.y + 58.0, p.x + 200.0, p.y + 58.0, 2.0, BORDER_COLOR, 0.45);
 
     c.draw_text(
         (p.x + 24.0) as i32,
@@ -2821,17 +3040,27 @@ fn draw_app_menu(c: &mut Canvas, view: &RingView) {
     for (i, entry) in view.app_entries.iter().enumerate() {
         let Some(cell) = l.app_cells.get(i) else { continue };
         let hovered = view.hovered == Some(RingHit::AppEntry(i));
+        // Entrance: cells slide up into place with a slight overshoot and
+        // fade in, staggered. Hovered cells lift a touch with a shadow.
+        let e = view.anim.panel_e.get(i).copied().unwrap_or(1.0);
+        let ea = e.clamp(0.0, 1.0);
+        let dy = (1.0 - e) * 16.0 - if hovered { 2.0 } else { 0.0 };
+        let cell = Rect { x: cell.x, y: cell.y + dy, w: cell.w, h: cell.h };
         if hovered {
-            c.fill_round_rect(cell.x, cell.y, cell.w, cell.h, 10.0, [36, 43, 62], 0.95);
-            c.stroke_round_rect(cell.x, cell.y, cell.w, cell.h, 10.0, 1.8, HOVER_COLOR, 0.85);
+            c.fill_round_rect(cell.x + 2.0, cell.y + 5.0, cell.w, cell.h, 10.0, [0, 0, 0], 0.35 * ea);
+            c.fill_round_rect(cell.x, cell.y, cell.w, cell.h, 10.0, [46, 55, 78], 0.95 * ea);
+            c.stroke_round_rect(cell.x, cell.y, cell.w, cell.h, 10.0, 1.8, HOVER_COLOR, 0.85 * ea);
+        } else {
+            c.fill_round_rect(cell.x, cell.y, cell.w, cell.h, 10.0, [24, 28, 42], 0.55 * ea);
         }
         let icon_cx = cell.x + 30.0;
         let icon_cy = cell.y + cell.h * 0.5;
+        let icon_r = if hovered { 21.5 } else { 19.0 };
         if let Some(ref icon) = entry.icon {
-            c.draw_icon(icon, icon_cx, icon_cy, 20.0);
+            c.draw_icon(icon, icon_cx, icon_cy, icon_r);
         } else {
             let col = hash_color(&entry.name);
-            c.draw_glyph_icon(&entry.name, icon_cx, icon_cy, 18.0, col);
+            c.draw_glyph_icon(&entry.name, icon_cx, icon_cy, icon_r - 1.0, col);
         }
         c.draw_text(
             (cell.x + 58.0) as i32,
@@ -2839,7 +3068,7 @@ fn draw_app_menu(c: &mut Canvas, view: &RingView) {
             2,
             &entry.name,
             if hovered { TEXT_MAIN } else { [225, 233, 247] },
-            0.98,
+            0.98 * ea,
             (((cell.w - 68.0) / 16.0).max(1.0)) as usize,
         );
     }
@@ -3032,6 +3261,7 @@ mod tests {
         let used = layout.used;
         let view = RingView {
             layout,
+            anim: RingAnim::default(),
             clock: "12:34".into(),
             date: "25.12.2026".into(),
             ring1,
@@ -3063,6 +3293,7 @@ mod tests {
         let used = layout.used;
         let view = RingView {
             layout,
+            anim: RingAnim::default(),
             clock: "12:34".into(),
             date: "25.12.2026".into(),
             ring1: Vec::new(),
